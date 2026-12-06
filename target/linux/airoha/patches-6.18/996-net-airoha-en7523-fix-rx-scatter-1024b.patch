@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nuri ilker Aslan <nuriilkeraslan@gmail.com>
+Date: Sun, 6 Dec 2026 14:15:00 +0300
+Subject: [PATCH] net: airoha: en7523: fix >1024B RX scatter drop
+
+On EN7523 (verified live on a Zyxel EX3501-T0 running Linux 6.18.66),
+setting RX_RING_SG_EN_MASK causes QDMA0 to split every RX frame larger
+than 1024 bytes into a 1024-byte head descriptor (ctrl=0xa0000400,
+MORE=1, valid msg1) and a continuation descriptor (MORE=0, msg1=0).
+
+Because airoha_qdma_rx_process() calls airoha_qdma_get_gdm_dev(eth, desc)
+unconditionally on every descriptor, the continuation descriptor fails
+with -ENODEV and silently drops the entire skb via free_frag (with
+eth0 errors=0, dropped=0), breaking >1024B frames (e.g. TLS/HTTPS)
+for clients behind the switch ports.
+
+Fix both layers:
+1. Keep RX_RING_SG_EN_MASK cleared on EN7523 so frames up to e->dma_len
+   (1726B) land in a single RX descriptor (also letting
+   en7523_wifi_fastpath handle full-MTU frames).
+2. In airoha_qdma_rx_process(), only call airoha_qdma_get_gdm_dev() on
+   the first descriptor (!q->skb); reuse q->skb->dev on continuation
+   descriptors.
+
+Signed-off-by: Nuri ilker Aslan <nuriilkeraslan@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1065,12 +1065,17 @@ static int airoha_qdma_rx_process(struct
+ 			continue;
+ 		}
+ 
+-		dev = airoha_qdma_get_gdm_dev(eth, desc);
+-		if (IS_ERR(dev))
+-			goto free_frag;
++		if (!q->skb) {
++			dev = airoha_qdma_get_gdm_dev(eth, desc);
++			if (IS_ERR(dev))
++				goto free_frag;
++			netdev = netdev_from_priv(dev);
++		} else {
++			netdev = q->skb->dev;
++			dev = netdev_priv(netdev);
++		}
+ 
+ 		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+-		netdev = netdev_from_priv(dev);
+ 
+ 		if (!q->skb) { /* first buffer */
+ 			q->skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
+@@ -1278,7 +1283,7 @@ static int airoha_qdma_init_rx_queue(str
+ 	 */
+ 	airoha_qdma_rmw(qdma, REG_RX_CPU_IDX(qid), RX_RING_CPU_IDX_MASK,
+ 			FIELD_PREP(RX_RING_CPU_IDX_MASK, ndesc - 1));
+-	if (lro_q)
++	if (lro_q || airoha_is_7523(eth))
+ 		airoha_qdma_clear(qdma, REG_RX_SCATTER_CFG(qid),
+ 				  RX_RING_SG_EN_MASK);
+ 	else
